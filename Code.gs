@@ -1,22 +1,35 @@
 /**
- * Google Apps Script for transforming EC order data (InputData) into
- * shipment import format (OutputData) based on dynamic column mapping
- * and SKU resolution using per-ReturnID SKU_ sheets.
+ * Google Apps Script for transforming EC order data into shipment import format.
  *
- * Spec summary (see docs/spec.md):
- * - Input sheet: InputData (row 1 header)
- * - Mapping sheet: ColumnMapping (A:InputColumnName, B:OutputColumnName, C:FixedValue)
- * - SKU mapping sheets: one per ReturnID, name = SKU_<ReturnID>
- *   Columns: Question | Answer | SKU | ProductName | Quantity
- * - Output sheet: OutputData (re-created every run)
- * - Adds custom menu: "データ変換" -> "データ変換実行"
- * - For each input row (from row 2):
- *     * Build base output fields from ColumnMapping
- *     * Identify question/answer pairs (質問1/回答1 ... 動的)
- *     * Resolve products via (ReturnID, 質問, 回答)
- *     * Output 1 row per resolved product (base fields + 商品コード, 商品名, 数量)
- * - Logs missing SKU sheet or unmatched question/answer combos.
+ * High-level:
+ *  - Input sheet: configurable name (SHEET_NAME_INPUT)
+ *  - Column mapping sheet: defines mappings & fixed values
+ *  - Unified SKU mapping sheet (SHEET_NAME_SKU): multi-condition rules with ReturnID column
+ *  - Output sheet recreated every run
+ *  - Dynamic 質問N / 回答N pairing
+ *  - Product columns can be auto-added or token-controlled via ColumnMapping
  */
+
+// === Configurable Sheet Names ===
+var SHEET_NAME_INPUT = 'InputData';
+var SHEET_NAME_OUTPUT = 'OutputData';
+var SHEET_NAME_COLUMN_MAPPING = 'ColumnMapping';
+var SHEET_NAME_SKU = 'SKU_Mapping'; // Unified SKU rule sheet (with ReturnID column)
+
+// === ColumnMapping Header Titles (row 1) ===
+var CM_HEADER_INPUT = 'InputColumnName';
+var CM_HEADER_OUTPUT = 'OutputColumnName';
+var CM_HEADER_FIXED = 'FixedValue';
+
+// === SKU Mapping Header Candidates ===
+// Mandatory logical columns & their canonical names
+var SKU_HEADER_RETURN_ID_CANDIDATES = ['ReturnID', 'リターンID'];
+var SKU_HEADER_SKU = 'SKU';
+var SKU_HEADER_PRODUCT_NAME_CANDIDATES = ['ProductName', '商品名'];
+var SKU_HEADER_QUANTITY_CANDIDATES = ['Quantity', '数量'];
+
+// === Input sheet ReturnID header candidates ===
+var INPUT_RETURN_ID_HEADER_CANDIDATES = ['リターンID', 'ReturnID', 'リターンId'];
 
 /**
  * Product related mapping tokens & default headers
@@ -43,14 +56,14 @@ function onOpen() {
 /** Entry point */
 function runTransformation() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var inputSheet = ss.getSheetByName('InputData');
+  var inputSheet = ss.getSheetByName(SHEET_NAME_INPUT);
   if (!inputSheet) {
-    logError('Input sheet "InputData" が存在しません。');
+    logError('Input sheet "' + SHEET_NAME_INPUT + '" が存在しません。');
     return;
   }
-  var mappingSheet = ss.getSheetByName('ColumnMapping');
+  var mappingSheet = ss.getSheetByName(SHEET_NAME_COLUMN_MAPPING);
   if (!mappingSheet) {
-    logError('Mapping sheet "ColumnMapping" が存在しません。');
+    logError('Mapping sheet "' + SHEET_NAME_COLUMN_MAPPING + '" が存在しません。');
     return;
   }
 
@@ -66,7 +79,7 @@ function runTransformation() {
   detectMisconfiguredProductColumns_(columnMappings, inputHeader);
 
     // 2. Build SKU mappings from all SKU_* sheets
-    var skuMappings = buildSkuMappings_(ss); // { returnId: [ {conditions:[{q,a}...], sku, productName, quantity} ] }
+  var skuMappings = buildSkuMappings_(ss); // { returnId: [ {conditions:[{q,a}...], sku, productName, quantity} ] }
 
   // 3. Prepare output sheet & header (place next to InputData)
   var outputSheet = prepareOutputSheet_(ss, columnMappings, inputSheet);
@@ -106,57 +119,66 @@ function readColumnMapping_(sheet) {
  * maps to a single-condition rule.
  */
 function buildSkuMappings_(ss) {
-  var sheets = ss.getSheets();
+  var sh = ss.getSheetByName(SHEET_NAME_SKU);
   var result = {};
-  sheets.forEach(function(sh){
-    var name = sh.getName();
-    if (!/^SKU_/.test(name)) return;
-    var returnId = name.replace(/^SKU_/, '').trim();
+  if (!sh) {
+    logWarn('SKU マッピングシート "' + SHEET_NAME_SKU + '" が存在しません。SKU 解決は行われません。');
+    return result;
+  }
+  var lastRow = sh.getLastRow();
+  var lastCol = sh.getLastColumn();
+  if (lastRow < 2 || lastCol < 5) {
+    logWarn('SKU マッピングシートに有効なデータ行がありません。');
+    return result;
+  }
+  var header = sh.getRange(1,1,1,lastCol).getValues()[0].map(function(h){ return (h||'').toString().trim(); });
+  // Locate required indices
+  var returnIdIdx = findHeaderIndex_(header, SKU_HEADER_RETURN_ID_CANDIDATES);
+  if (returnIdIdx === -1) {
+    logWarn('SKU マッピングシート: ReturnID 列が見つかりません。');
+    return result;
+  }
+  var skuIdx = header.findIndex(function(h){ return equalsIgnoreCase_(h, SKU_HEADER_SKU); });
+  if (skuIdx === -1) {
+    logWarn('SKU マッピングシート: SKU 列が見つかりません。');
+    return result;
+  }
+  var productNameIdx = findHeaderIndex_(header, SKU_HEADER_PRODUCT_NAME_CANDIDATES);
+  var quantityIdx = findHeaderIndex_(header, SKU_HEADER_QUANTITY_CANDIDATES);
+
+  // Condition columns: all indices < skuIdx excluding returnIdIdx, paired sequentially
+  var conditionCols = [];
+  for (var i=0;i<skuIdx;i++) {
+    if (i === returnIdIdx) continue;
+    conditionCols.push(i);
+  }
+  var conditionPairs = [];
+  for (var c=0;c<conditionCols.length;c+=2) {
+    var qCol = conditionCols[c];
+    var aCol = conditionCols[c+1];
+    if (typeof aCol === 'undefined') break; // incomplete
+    conditionPairs.push({qCol:qCol, aCol:aCol});
+  }
+
+  var body = sh.getRange(2,1,lastRow-1,lastCol).getValues();
+  body.forEach(function(r){
+    var returnId = toStringSafe_(r[returnIdIdx]);
     if (!returnId) return;
-    var lastRow = sh.getLastRow();
-    var lastCol = sh.getLastColumn();
-    if (lastRow < 2 || lastCol < 3) return;
-
-    // Read entire sheet
-    var header = sh.getRange(1,1,1,lastCol).getValues()[0].map(function(h){ return (h||'').toString().trim(); });
-    // Find SKU column index
-    var skuIdx = header.findIndex(function(h){ return /^SKU$/i.test(h); });
-    if (skuIdx === -1) {
-      logWarn('SKU_* シート "' + name + '" に SKU 列が見つかりません。スキップします。');
-      return;
-    }
-    var productNameIdx = header.findIndex(function(h){ return /^(ProductName|商品名)$/i.test(h); });
-    var quantityIdx = header.findIndex(function(h){ return /^(Quantity|数量)$/i.test(h); });
-
-    // Condition columns are from 0 .. skuIdx-1, taken as pairs (Qn, An)
-    var conditionColPairs = [];
-    for (var c=0; c<skuIdx; c+=2) {
-      var qCol = c;
-      var aCol = c+1;
-      if (aCol >= skuIdx) break; // incomplete pair
-      conditionColPairs.push({qCol:qCol, aCol:aCol});
-    }
-
-    var body = sh.getRange(2,1,lastRow-1,lastCol).getValues();
-    body.forEach(function(r){
-      var sku = toStringSafe_(r[skuIdx]);
-      if (!sku) return;
-      var productName = productNameIdx !== -1 ? toStringSafe_(r[productNameIdx]) : '';
-      var qtyRaw = quantityIdx !== -1 ? r[quantityIdx] : '';
-      var quantity = 1;
-      if (!(qtyRaw === '' || qtyRaw === null || typeof qtyRaw === 'undefined')) {
-        quantity = Number(qtyRaw) || 1;
-      }
-      var conditions = [];
-      conditionColPairs.forEach(function(p){
-        var q = normalizeQA_(toStringSafe_(r[p.qCol]));
-        var a = normalizeQA_(toStringSafe_(r[p.aCol]));
-        if (q && a) conditions.push({q:q, a:a});
-      });
-      if (conditions.length === 0) return; // need at least one condition
-      if (!result[returnId]) result[returnId] = [];
-      result[returnId].push({ conditions: conditions, sku: sku, productName: productName, quantity: quantity });
+    var sku = toStringSafe_(r[skuIdx]);
+    if (!sku) return;
+    var productName = productNameIdx !== -1 ? toStringSafe_(r[productNameIdx]) : '';
+    var qtyRaw = quantityIdx !== -1 ? r[quantityIdx] : '';
+    var quantity = 1;
+    if (!(qtyRaw === '' || qtyRaw === null || typeof qtyRaw === 'undefined')) quantity = Number(qtyRaw) || 1;
+    var conditions = [];
+    conditionPairs.forEach(function(p){
+      var q = normalizeQA_(toStringSafe_(r[p.qCol]));
+      var a = normalizeQA_(toStringSafe_(r[p.aCol]));
+      if (q && a) conditions.push({q:q, a:a});
     });
+    if (conditions.length === 0) return;
+    if (!result[returnId]) result[returnId] = [];
+    result[returnId].push({ conditions: conditions, sku: sku, productName: productName, quantity: quantity });
   });
   return result;
 }
@@ -165,9 +187,9 @@ function buildSkuMappings_(ss) {
  * Creates (or recreates) OutputData sheet and writes header.
  */
 function prepareOutputSheet_(ss, columnMappings, inputSheet) {
-  var existing = ss.getSheetByName('OutputData');
+  var existing = ss.getSheetByName(SHEET_NAME_OUTPUT);
   if (existing) ss.deleteSheet(existing);
-  var sheet = ss.insertSheet('OutputData'); // create then reposition
+  var sheet = ss.insertSheet(SHEET_NAME_OUTPUT); // create then reposition
   var header = columnMappings.map(function(m) { return m.output; });
   // Detect if any product tokens were defined by user
   var hasProductToken = columnMappings.some(function(m){ return isProductToken_(m.input); });
@@ -218,10 +240,9 @@ function transformRows_(inputSheet, outputSheet, columnMappings, skuMappings) {
   }
 
   // Determine index of ReturnID column
-  var returnIdHeaderCandidates = ['リターンID', 'ReturnID', 'リターンId'];
   var returnIdColIndex = -1;
-  for (var i=0;i<returnIdHeaderCandidates.length;i++) {
-    var cand = returnIdHeaderCandidates[i];
+  for (var i=0;i<INPUT_RETURN_ID_HEADER_CANDIDATES.length;i++) {
+    var cand = INPUT_RETURN_ID_HEADER_CANDIDATES[i];
     if (headerIndex.hasOwnProperty(cand)) { returnIdColIndex = headerIndex[cand]; break; }
   }
   if (returnIdColIndex === -1) {
@@ -379,6 +400,17 @@ function isReservedProductOutput_(name){
   // Also consider any ColumnMapping-defined product token outputs (handled at runtime by presence of product tokens)
   return false;
 }
+
+// === Utility: header index helpers ===
+function findHeaderIndex_(headerArr, candidates) {
+  for (var i=0;i<headerArr.length;i++) {
+    for (var j=0;j<candidates.length;j++) {
+      if (equalsIgnoreCase_(headerArr[i], candidates[j])) return i;
+    }
+  }
+  return -1;
+}
+function equalsIgnoreCase_(a,b){ return a && b && a.toString().toLowerCase() === b.toString().toLowerCase(); }
 
 /**
  * (Optional) Debug function to inspect current SKU mapping structure in logs.
